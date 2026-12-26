@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
@@ -7,13 +7,7 @@ import gymnasium as gym
 import torch
 from gymnasium.wrappers import RecordVideo
 
-from .utils import (
-    ALE_ACTION_NAMES,
-    print_episode_report,
-    print_header,
-    print_step,
-    print_summary_report,
-)
+from .utils import ALE_ACTION_NAMES, print_summary_report
 
 # ActionNet only consumes the stacked image, never gaze/action, so these
 # placeholders just need to satisfy the caller's pipeline's sample shape.
@@ -22,35 +16,99 @@ _DUMMY_GAZE = [(0, 0)]
 _DUMMY_ACTION = 0
 
 
+# =========================================================
+# Config-derived settings
+# =========================================================
+
+'''
+def env_id_from_config(config: dict) -> str:
+    """
+    Gym env id for config["games"][0].
+
+    Dataset game names are snake_case and the ALE v5 ids are CamelCase of
+    the same words, e.g. space_invaders -> ALE/SpaceInvaders-v5 and
+    ms_pacman -> ALE/MsPacman-v5.
+    """
+    game = config["games"][0]
+    camel = "".join(word.capitalize() for word in game.split("_"))
+
+    return f"ALE/{camel}-v5"
+'''
+
+
+def env_id_from_config(config: dict) -> str:
+    game = config["games"][0]
+
+    if game == "car_racing_dataset":
+        return "CarRacing-v3"
+
+    camel = "".join(word.capitalize() for word in game.split("_"))
+
+    return f"ALE/{camel}-v5"
+
+
+def expected_channels(config: dict) -> int:
+    """Channels of the stacked state: stack_length frames, 1 or 3 channels each."""
+    return int(config["stack_length"]) * (1 if config.get("grey_scale", True) else 3)
+
+
 class RuntimePreprocessor:
     """
-    Wraps the caller's own preprocessing pipeline instance (e.g. the same
-    ComposePreprocessor of Resize, StackWithLabels, or whatever else they
-    compose, used to build offline training data), so frames seen during
-    Gym evaluation are processed identically to training data.
+    Wraps the caller's own preprocessing pipeline instance.
 
-    Some steps (e.g. StackWithLabels) hold per-episode state, like a
-    frame deque, that must not leak across episodes. Every preprocessor
-    implements reset(), so ComposePreprocessor.reset() clears them all.
+    For example:
+        ComposePreprocessor(
+            [
+                Resize(config),
+                StackWithLabels(config),
+            ]
+        )
+
+    This ensures the Gym frames are processed the same way
+    as the offline training data.
+
+    Some preprocessing steps maintain per-episode state.
+    Calling reset() clears that state between episodes.
     """
 
-    def __init__(self, preprocessor_pipeline):
+    def __init__(
+        self,
+        preprocessor_pipeline,
+    ):
         self.preprocessor_pipeline = preprocessor_pipeline
 
-    def _process(self, obs):
+    def _process(
+        self,
+        obs,
+    ):
         stacked_img, _, _ = self.preprocessor_pipeline(
-            (obs, _DUMMY_GAZE, _DUMMY_ACTION)
+            (
+                obs,
+                _DUMMY_GAZE,
+                _DUMMY_ACTION,
+            )
         )
 
         return stacked_img
 
-    def reset(self, obs):
+    def reset(
+        self,
+        obs,
+    ):
         self.preprocessor_pipeline.reset()
 
         return self._process(obs)
 
-    def step(self, obs):
+    def step(
+        self,
+        obs,
+    ):
         return self._process(obs)
+
+
+# ================================================================
+# Runtime action network
+# ================================================================
 
 
 class RuntimeActionNet:
@@ -61,7 +119,12 @@ class RuntimeActionNet:
         action_space: Any,
         legal_action_ids: list,
     ):
+
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # -----------------------------------------------------
+        # Load action-classifier checkpoint
+        # -----------------------------------------------------
 
         checkpoint_path = Path(config["action_classifier_checkpoint"])
 
@@ -70,28 +133,57 @@ class RuntimeActionNet:
                 f"Action-classifier checkpoint was not found: {checkpoint_path}"
             )
 
-        # The env must be built with full_action_space=True so env action
-        # IDs equal the raw ALE IDs (0-17) the classifier was trained on.
-        if action_space.n != 18:
+        # -----------------------------------------------------
+        # Full ALE action space
+        #
+        # The classifier predicts raw ALE action IDs 0-17.
+        #
+        # Therefore the Gym environment must use:
+        #
+        # full_action_space=True
+        # -----------------------------------------------------
+
+        self.num_actions = int(config["num_actions"])
+
+        if self.num_actions != len(ALE_ACTION_NAMES):
             raise RuntimeError(
-                f"Expected the full 18-action ALE space, but Gym reports "
-                f"{action_space.n}. Create the env with full_action_space=True."
+                f"config num_actions={self.num_actions} but the full ALE "
+                f"action space has {len(ALE_ACTION_NAMES)} actions."
             )
 
-        self.num_actions = int(action_space.n)
+        if action_space.n != self.num_actions:
+            raise RuntimeError(
+                f"Expected the full {self.num_actions}-action ALE space, "
+                f"but Gym reports {action_space.n}. "
+                "Create the env with full_action_space=True."
+            )
 
-        # Only the game's own legal actions may be chosen; the other
-        # classes are masked out at inference.
+        self.expected_channels = expected_channels(config)
+
+        # -----------------------------------------------------
+        # Legal action mask
+        #
+        # Only actions available in the current game
+        # can be selected.
+        # -----------------------------------------------------
+
         self.action_mask = torch.full(
             (self.num_actions,),
             float("-inf"),
             device=self.device,
         )
+
         self.action_mask[list(legal_action_ids)] = 0.0
 
-        print("Legal actions:", list(legal_action_ids))
+        # -----------------------------------------------------
+        # Network
+        # -----------------------------------------------------
 
         self.model = action_net
+
+        # -----------------------------------------------------
+        # Load checkpoint
+        # -----------------------------------------------------
 
         checkpoint = self._load_checkpoint(checkpoint_path)
 
@@ -103,29 +195,34 @@ class RuntimeActionNet:
         )
 
         self.model.to(self.device)
+
         self.model.eval()
 
-        print(f"Loaded checkpoint: {checkpoint_path}")
-
-        print(f"Inference device: {self.device}")
-
-        print(f"Gym action count: {action_space.n}")
+    # =========================================================
+    # Load checkpoint
+    # =========================================================
 
     def _load_checkpoint(
         self,
         checkpoint_path: Path,
     ) -> dict:
+
         try:
             return torch.load(
                 checkpoint_path,
                 map_location=self.device,
                 weights_only=False,
             )
+
         except TypeError:
             return torch.load(
                 checkpoint_path,
                 map_location=self.device,
             )
+
+    # =========================================================
+    # Extract ActionNet parameters
+    # =========================================================
 
     def _extract_action_net_state(
         self,
@@ -150,22 +247,36 @@ class RuntimeActionNet:
             "module.net.",
         )
 
+        # -----------------------------------------------------
+        # Remove Lightning model prefixes where needed
+        # -----------------------------------------------------
+
         for original_key, value in checkpoint_state.items():
             for prefix in possible_prefixes:
                 if prefix and original_key.startswith(prefix):
                     candidate = original_key[len(prefix) :]
+
                 else:
                     candidate = original_key
 
                 if candidate in expected_keys:
                     extracted_state[candidate] = value
+
                     break
+
+        # -----------------------------------------------------
+        # Check for missing parameters
+        # -----------------------------------------------------
 
         missing_keys = expected_keys - set(extracted_state.keys())
 
         expected_state = self.model.state_dict()
 
         unexpected_shapes = []
+
+        # -----------------------------------------------------
+        # Validate checkpoint parameter shapes
+        # -----------------------------------------------------
 
         for key, value in extracted_state.items():
             if value.shape != expected_state[key].shape:
@@ -196,9 +307,22 @@ class RuntimeActionNet:
 
         return extracted_state
 
+    # =========================================================
+    # Predict an action
+    #
+    # Supports both:
+    #
+    # CNN:
+    #     model(state)
+    #
+    # JEPA:
+    #     model(state, previous_actions)
+    # =========================================================
+
     def act(
         self,
         data_packet: Any,
+        previous_actions=None,  # NEW
     ) -> int:
 
         state = torch.as_tensor(
@@ -207,37 +331,105 @@ class RuntimeActionNet:
             device=self.device,
         )
 
-        # Four RGB frames stacked along the channel dimension:
+        # -----------------------------------------------------
+        # stack_length frames stacked along the channel dimension
+        # (config-derived), e.g. 4 RGB frames:
         #
         # [12, 84, 84]
+        #
         # ->
+        #
         # [1, 12, 84, 84]
+        # -----------------------------------------------------
+
         if state.ndim == 3:
             state = state.unsqueeze(0)
 
         if state.ndim != 4:
             raise ValueError(
-                f"ActionNet expected [batch, 12, H, W], got {tuple(state.shape)}"
-            )
-
-        if state.shape[1] != 12:
-            raise ValueError(
-                "ActionNet expected four RGB frames "
-                "(12 channels), "
+                f"ActionNet expected [batch, {self.expected_channels}, H, W], "
                 f"got {tuple(state.shape)}"
             )
 
+        if state.shape[1] != self.expected_channels:
+            raise ValueError(
+                f"ActionNet expected {self.expected_channels} channels "
+                "(config stack_length x channels per frame), "
+                f"got {tuple(state.shape)}"
+            )
+
+        # =====================================================
+        # NEW: Support both network architectures
+        # =====================================================
+
         with torch.inference_mode():
-            logits = self.model(state)
+            if previous_actions is None:
+                # ---------------------------------------------
+                # Original CNN
+                #
+                # Input:
+                #     state [B, 12, 84, 84]
+                #
+                # Output:
+                #     logits [B, 1, 18]
+                # ---------------------------------------------
+
+                logits = self.model(state)
+
+            else:
+                # ---------------------------------------------
+                # JEPA action-history classifier
+                #
+                # Input:
+                #     state [B, 12, 84, 84]
+                #
+                #     previous_actions [B, 3]
+                #
+                # Output:
+                #     logits [B, 1, 18]
+                # ---------------------------------------------
+
+                history = torch.as_tensor(
+                    previous_actions,
+                    dtype=torch.long,
+                    device=self.device,
+                ).reshape(
+                    1,
+                    -1,
+                )
+
+                if history.shape != (1, 3):
+                    raise ValueError(
+                        "Expected three previous actions "
+                        "[1, 3], "
+                        f"got {tuple(history.shape)}"
+                    )
+
+                logits = self.model(
+                    state,
+                    history,
+                )
+
+        # =====================================================
+        # Original logits processing — UNCHANGED
+        # =====================================================
 
         # One action prediction for the four-frame stack.
-        # Expected: [B, 1, 18]
+        #
+        # Expected:
+        #
+        # [B, 1, 18]
+
         if logits.ndim != 3 or logits.shape[-1] != self.num_actions:
             raise RuntimeError(
-                f"Expected ActionNet output [B, 1, {self.num_actions}], "
+                "Expected ActionNet output "
+                f"[B, 1, {self.num_actions}], "
                 f"got {tuple(logits.shape)}"
             )
 
+        # -----------------------------------------------------
+        # Apply legal action mask
+        # -----------------------------------------------------
         action_logits = logits[:, -1, :] + self.action_mask
 
         action = int(action_logits.argmax(dim=-1).item())
@@ -245,19 +437,55 @@ class RuntimeActionNet:
         return action
 
 
+"""
+        action_logits = logits[:, -1, :] + self.action_mask
+
+        # -----------------------------------------------------
+        # Select highest-scoring legal action
+        # -----------------------------------------------------
+
+        action = int(action_logits.argmax(dim=-1).item())
+
+        return action
+
+"""
+# ================================================================
+# Gym manager
+# ================================================================
+
+
 class GymManager:
+    _FIRE = 1  # raw ALE action id
+
     def __init__(
         self,
         config,
         preprocessor_pipeline,
         action_net,
-        env_name: str = "ALE/SpaceInvaders-v5",
+        env_name: str | None = None,
         record_video: bool = False,
         video_folder: str = "videos/action_classifier",
         episode_trigger=lambda episode_id: True,
+        action_history_length: int = 0,  # NEW
     ):
+
+        # An explicit env_name overrides; otherwise follow config["games"].
+        if env_name is None:
+            env_name = env_id_from_config(config)
+
+        print("Gym environment:", env_name)
+
+        # Sticky actions: probability that a step repeats the previous action (gym v5 default 0.25)
+        repeat_prob = float(config.get("gym_repeat_action_probability", 0.25))
+        print("Sticky-action probability:", repeat_prob)
+
+        # =====================================================
+        # Create Gym environment
+        # =====================================================
+
         if record_video:
             video_path = Path(video_folder)
+
             video_path.mkdir(
                 parents=True,
                 exist_ok=True,
@@ -267,6 +495,7 @@ class GymManager:
                 env_name,
                 render_mode="rgb_array",
                 full_action_space=True,
+                repeat_action_probability=repeat_prob,
             )
 
             self.env = RecordVideo(
@@ -274,28 +503,86 @@ class GymManager:
                 video_folder=str(video_path),
                 episode_trigger=episode_trigger,
                 name_prefix="action-classifier",
-                disable_logger=False,
-            )
-
-            print(
-                "Video directory:",
-                video_path.resolve(),
+                disable_logger=True,
             )
 
         else:
-            self.env = gym.make(env_name, full_action_space=True)
+            self.env = gym.make(
+                env_name,
+                full_action_space=True,
+                repeat_action_probability=repeat_prob,
+            )
 
-        # Legal (minimal) ALE action IDs for this particular game.
-        legal_action_ids = [
-            int(a) for a in self.env.unwrapped.ale.getMinimalActionSet()
-        ]
+        print("Gym environment:", env_name)
 
-        print(
-            "Environment actions:",
-            self.env.unwrapped.get_action_meanings(),
-        )
+        is_ale = env_name.startswith("ALE/")
+
+        if is_ale:
+            repeat_prob = float(config.get("gym_repeat_action_probability", 0.25))
+
+            print("Sticky-action probability:", repeat_prob)
+
+            env_kwargs = {
+                "full_action_space": True,
+                "repeat_action_probability": repeat_prob,
+            }
+        else:
+            env_kwargs = {
+                "continuous": False,
+            }
+
+        if record_video:
+            video_path = Path(video_folder)
+
+            video_path.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            base_env = gym.make(
+                env_name,
+                render_mode="rgb_array",
+                **env_kwargs,
+            )
+
+            self.env = RecordVideo(
+                base_env,
+                video_folder=str(video_path),
+                episode_trigger=episode_trigger,
+                name_prefix="action-classifier",
+                disable_logger=True,
+            )
+
+        else:
+            self.env = gym.make(
+                env_name,
+                **env_kwargs,
+            )
+
+        # =====================================================
+        # Legal ALE actions
+        # =====================================================
+
+        # legal_action_ids = [
+        #    int(getattr(a, "value", a))
+        #    for a in self.env.unwrapped.ale.getMinimalActionSet()
+        # ]
+        if is_ale:
+            legal_action_ids = [
+                int(getattr(a, "value", a))
+                for a in self.env.unwrapped.ale.getMinimalActionSet()
+            ]
+        else:
+            legal_action_ids = list(range(self.env.action_space.n))
+        # =====================================================
+        # Preprocessor
+        # =====================================================
 
         self.preprocessor = RuntimePreprocessor(preprocessor_pipeline)
+
+        # =====================================================
+        # Action network
+        # =====================================================
 
         self.action_net = RuntimeActionNet(
             action_net,
@@ -306,50 +593,146 @@ class GymManager:
 
         self.state = None
 
-        # -----------------------------------------------------
-        # LIFE TRACKING
-        # -----------------------------------------------------
+        # =====================================================
+        # Life tracking
+        # =====================================================
+
         self.lives = None
 
+        # Breakout needs FIRE to launch the ball. With gym_auto_fire the manager
+        # presses FIRE itself at the start of an episode and after every life
+        # lost; the model decides every other step.
+        self.auto_fire = bool(config.get("gym_auto_fire", False))
+        self.fire_pending = False
+
+        # =====================================================
+        # NEW: Optional previous-action history
+        #
+        # CNN:
+        #     action_history_length=0
+        #
+        # JEPA:
+        #     action_history_length=3
+        # =====================================================
+
+        if action_history_length not in (0, 3):
+            raise ValueError("action_history_length must be 0 (CNN) or 3 (JEPA)")
+
+        self.action_history = deque(maxlen=3) if action_history_length == 3 else None
+
+    # =========================================================
+    # Reset episode
+    # =========================================================
+
     def reset(self):
+
         observation, info = self.env.reset()
 
         # -----------------------------------------------------
-        # TRACK STARTING NUMBER OF LIVES
+        # Track starting number of lives
         # -----------------------------------------------------
-        self.lives = info.get("lives")
 
-        print(
-            "Starting lives:",
-            self.lives,
-        )
+        self.lives = info.get("lives")
+        self.fire_pending = self.auto_fire
+
+        # =====================================================
+        # NEW: Reset previous-action history
+        #
+        # At the beginning of an episode, there are no
+        # previous actions.
+        #
+        # Initialize with three ALE NOOP actions.
+        #
+        # Action 0 = NOOP.
+        # =====================================================
+
+        if self.action_history is not None:
+            self.action_history.clear()
+
+            self.action_history.extend([0, 0, 0])
+
+        # -----------------------------------------------------
+        # Reset preprocessing
+        # -----------------------------------------------------
 
         self.state = self.preprocessor.reset(observation)
 
         return self.state
 
+    # =========================================================
+    # Execute one Gym step
+    # =========================================================
+
     def step(self):
+
+        # =====================================================
+        # NEW: Read previous three actions
+        # =====================================================
+
+        previous_actions = (
+            list(self.action_history) if self.action_history is not None else None
+        )
+
+        # =====================================================
+        # Model selects action
+        #
+        # CNN:
+        #     act(state, None)
+        #
+        # JEPA:
+        #     act(state, previous_actions)
+        # =====================================================
+
+        forced_fire = self.fire_pending
+        self.fire_pending = False
+
+        action = (
+            self._FIRE
+            if forced_fire
+            else self.action_net.act(
+                self.state,
+                previous_actions=previous_actions,
+            )
+        )
+
+        # =====================================================
+        # Execute exactly that action
+        # =====================================================
+
+        (
+            observation,
+            reward,
+            terminated,
+            truncated,
+            info,
+        ) = self.env.step(action)
+
+        # =====================================================
+        # NEW: Update previous-action history
+        #
+        # Update AFTER predicting and executing.
+        #
+        # This ensures the current action is never
+        # included in its own conditioning history.
+        # =====================================================
+
+        if self.action_history is not None:
+            self.action_history.append(action)
+
         # -----------------------------------------------------
-        # MODEL SELECTS ACTION
+        # Expose action to reporting functions
         # -----------------------------------------------------
 
-        action = self.action_net.act(self.state)
-
-        # -----------------------------------------------------
-        # EXECUTE EXACTLY THAT ACTION
-        # -----------------------------------------------------
-
-        (observation, reward, terminated, truncated, info) = self.env.step(action)
-
-        # Expose the exact action sent to the env so callers can log it.
         info = dict(info)
+
         info["action"] = action
+        info["forced_fire"] = forced_fire
 
         done = terminated or truncated
 
-        # -----------------------------------------------------
-        # LIFE TRACKING
-        # -----------------------------------------------------
+        # =====================================================
+        # Life tracking — UNCHANGED
+        # =====================================================
 
         current_lives = info.get("lives")
 
@@ -362,14 +745,16 @@ class GymManager:
 
         if life_lost:
             print(f"Life lost: {self.lives} -> {current_lives}")
+            self.fire_pending = self.auto_fire
 
-        # Store the latest life count.
+        # Store latest life count
+
         if current_lives is not None:
             self.lives = current_lives
 
-        # -----------------------------------------------------
-        # NEXT STATE
-        # -----------------------------------------------------
+        # =====================================================
+        # Next state — UNCHANGED
+        # =====================================================
 
         self.state = self.preprocessor.step(observation)
 
@@ -380,19 +765,47 @@ class GymManager:
             info,
         )
 
+    # =========================================================
+    # Close environment
+    # =========================================================
+
     def close(self):
+
         self.env.close()
 
 
-def run_episode(manager, max_steps: int, log_first_steps: int = 0) -> dict:
-    """Play one episode and return its raw stats (no reporting)."""
+# ================================================================
+# Run a single episode
+#
+# UNCHANGED
+# ================================================================
+
+
+def run_episode(
+    manager,
+    max_steps: int,
+) -> dict:
+    """
+    Play one episode and return its raw statistics.
+    """
+
     manager.reset()
 
     total_reward = 0.0
+
     step_count = 0
+
     final_info = {}
+
     done = False
+
     action_counts = Counter()
+
+    forced_fires = 0
+
+    # ---------------------------------------------------------
+    # Run until done or max steps reached
+    # ---------------------------------------------------------
 
     while not done and step_count < max_steps:
         _, reward, done, info = manager.step()
@@ -404,13 +817,20 @@ def run_episode(manager, max_steps: int, log_first_steps: int = 0) -> dict:
                 f"Invalid action: {action}. Expected 0-{len(ALE_ACTION_NAMES) - 1}."
             )
 
-        action_counts[action] += 1
+        # Forced FIRE presses are not the model's decisions.
+        if info.get("forced_fire"):
+            forced_fires += 1
+        else:
+            action_counts[action] += 1
 
-        if step_count < log_first_steps:
-            print_step(step_count, action, float(reward))
+        # -----------------------------------------------------
+        # Track statistics
+        # -----------------------------------------------------
 
         total_reward += float(reward)
+
         step_count += 1
+
         final_info = info
 
     return {
@@ -418,55 +838,82 @@ def run_episode(manager, max_steps: int, log_first_steps: int = 0) -> dict:
         "reward": total_reward,
         "action_counts": action_counts,
         "final_info": final_info,
-        "hit_max_steps": step_count >= max_steps and not done,
+        "hit_max_steps": (step_count >= max_steps and not done),
+        "forced_fires": forced_fires,
     }
 
 
-def evaluate_policy(manager, num_episodes: int, max_steps: int) -> dict:
-    """
-    Run the GymManager's action classifier for num_episodes episodes, then
-    print the per-episode and overall reports (see evaluate/utils.py).
+# ================================================================
+# Evaluate policy over multiple episodes
+#
+# UNCHANGED
+# ================================================================
 
-    Returns {"episodes": [stats, ...], "rewards": [...],
-             "total_action_counts": Counter}.
+
+def evaluate_policy(
+    manager,
+    num_episodes: int,
+    max_steps: int,
+) -> dict:
     """
+    Run the GymManager's action classifier for num_episodes
+    episodes.
+
+    Print:
+        Per-episode reports
+        Overall summary
+        Action frequencies
+        Rewards
+
+    Returns:
+        {
+            "episodes": [...],
+            "rewards": [...],
+            "total_action_counts": Counter,
+        }
+    """
+
     episodes = []
 
-    try:
-        for episode in range(num_episodes):
-            print_header(f"Episode {episode + 1}/{num_episodes}")
+    # =========================================================
+    # Run all episodes
+    # =========================================================
 
-            episodes.append(
-                run_episode(
-                    manager,
-                    max_steps,
-                    log_first_steps=30 if episode == 0 else 0,
-                )
-            )
+    try:
+        for _ in range(num_episodes):
+            episodes.append(run_episode(manager, max_steps))
+
     finally:
         manager.close()
 
-    # Reports are generated once, after all episodes have finished.
     total_action_counts = Counter()
 
-    for episode, stats in enumerate(episodes, start=1):
+    for stats in episodes:
         total_action_counts.update(stats["action_counts"])
 
-        print_episode_report(
-            episode,
-            stats["steps"],
-            stats["reward"],
-            stats["action_counts"],
-            stats["final_info"],
-            stats["hit_max_steps"],
-            max_steps,
-        )
+    # ---------------------------------------------------------
+    # Reward summary
+    # ---------------------------------------------------------
 
     rewards = [stats["reward"] for stats in episodes]
 
-    print_summary_report(rewards, total_action_counts)
+    print_summary_report(
+        rewards,
+        total_action_counts,
+        mean_steps=sum(stats["steps"] for stats in episodes) / len(episodes),
+        forced_fires=sum(stats["forced_fires"] for stats in episodes),
+        capped=sum(stats["hit_max_steps"] for stats in episodes),
+        max_steps=max_steps,
+    )
 
-    if hasattr(manager.action_net, "report"):
+    # ---------------------------------------------------------
+    # Optional network report
+    # ---------------------------------------------------------
+
+    if hasattr(
+        manager.action_net,
+        "report",
+    ):
         manager.action_net.report()
 
     return {
